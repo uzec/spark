@@ -1,5 +1,38 @@
 # Changelog
 
+## Beta 2: Derive identity from the seed
+
+- **Identity derived from the seed alone** (`spark-identity`, `Identity`)
+  - The Ed25519 signing key, the X25519 key, the keyring AEAD key and the keyring address (`Addr`) are derived exactly as `docs/PROTOCOL.md` §2 specifies.
+  - Only `from_mnemonic`, `from_seed` and `from_phrase` construct an `Identity`. The BIP-39 passphrase is fixed to empty and is not a parameter (`docs/PROTOCOL.md` §9.1 is still open).
+  - No at-rest key storage (build-notes §5 lists it for stage 2; a `pure` crate has no filesystem and no passphrase is decided, so it is deferred to `spark-client`).
+- **24-word mnemonics only** (`spark_crypto::Mnemonic`)
+  - Entropy is passed in by the caller (`from_entropy`); the crate never reads OS randomness and has no `getrandom` dependency.
+  - `parse` rejects valid 12-word phrases (`WrongWordCount`) as well as unknown words and bad checksums; surrounding whitespace is trimmed.
+- **`spark-crypto` wraps audited primitives** (`spark-crypto`: `hash`, `kdf`, `sign`, `kem`, `secret`)
+  - SHA-256, HKDF-SHA256 (extract and expand kept separate), Ed25519 and X25519, through `sha2`, `hkdf`, `ed25519-dalek` and `x25519-dalek`; no algorithm of its own.
+  - Derived secret bytes are held in `Secret<N>`: zeroized on drop, compared in constant time, `Debug` shows only the length. `SigningKey` and `KemSecret` wrap the dalek keys, zeroized through their `zeroize` feature. `SigningKey`, `KemSecret` and `Mnemonic` also redact `Debug`; `Identity` shows only its `Addr`.
+  - XChaCha20-Poly1305, HMAC-SHA256 and the RFC 9474 blind-signature client (all in `docs/PROTOCOL.md` §1) are not implemented yet.
+- **Derivation frozen by committed test vectors** (`crates/spark-identity/tests/vectors.txt`, written by the `gen-vectors` example): two seeds (all-zero and counting entropy), each pinning the phrase, seed, both public keys, `addr` and the keyring key.
+- **Harness rejects non-seed constructors of `Identity`** (`spark_invariants::check_identity_constructors`)
+  - Reads `crates/spark-identity/src/lib.rs` and fails on a `pub fn` in `impl Identity` whose signature line returns `Self` or `Identity` (bare or in a `Result`) and is not one of the three seed constructors.
+  - Also fails on `Deserialize`, `Default`, `From<[u8…]>` or `FromStr` derived or implemented for `Identity`.
+  - New broken fixture: a `from_device_backup` constructor (`fixtures/broken/identity-backdoor.rs`).
+- **Reproducibility check covers dependencies and build location** (`scripts/verify-reproducible.sh`, `scripts/build-repro.sh`)
+  - The two builds go to differently named temporary directories outside the repo (were `repro-a` and `repro-b` inside it), so a pass also shows the output does not depend on the build path.
+  - Artifacts under `release/deps/` are compared too (were top-level binaries and rlibs only).
+  - Proc-macro dylibs (`.dylib`, `.so`, `.dll`) are excluded and listed on every run (the macOS linker writes their absolute output path into the install name after `--remap-path-prefix`; they never ship, and their output is in the compared rlibs).
+  - `build-repro.sh` refuses an output directory inside the repo and remaps the output directory to `/target` (build scripts such as `serde_core`'s embed it).
+  - `.gitignore` drops `repro-a` and `repro-b` and ignores `/out`.
+- Measured:
+  - 2026-08-31, `scripts/verify-reproducible.sh`, one machine, two differently named build directories: 15 → 65 artifacts byte-identical (now including `release/deps/` and the new dependencies); the excluded proc-macro dylibs differ in 53 bytes of 2.8 MB, all of it the output path (README "Status"; comment in the script).
+  - 2026-08-31, the `docs/PROTOCOL.md` §2 derivation chain against an independent Python PBKDF2-HMAC-SHA512 and HKDF-SHA256 implementation: matches; the zero-entropy mnemonic matches the official BIP-39 test vector (README "Status").
+- Tests added: 16
+  - identity derivation (12): drift from the frozen vectors, two purposes sharing a key, weakened or corrupt mnemonics being accepted, secrets in `Debug` output.
+  - identity constructors in the harness (4): a non-seed constructor, derive or impl for `Identity`; the vectors file going missing.
+- Docs: README.md "Status" (stage 2 of 12; how gates 1 and 2 hold; `cargo test --workspace` and the artifact count).
+- Total: 13 .rs files changed (10 new), +995 / −11 lines; data and config files: `.gitignore`, `scripts/build-repro.sh`, `scripts/verify-reproducible.sh`, `crates/spark-identity/tests/vectors.txt`; dependencies: added `sha2` 0.10, `hkdf` 0.12, `ed25519-dalek` 2, `x25519-dalek` 2, `bip39` 2, `zeroize` 1 and `subtle` 2 (`spark-crypto`), and `zeroize` 1 (`spark-identity`); tests: 14 → 30 (`cargo test --workspace` all passing).
+
 ## Beta 1: Correct the cargo-deny config
 
 - **cargo-deny config corrected** (`deny.toml`)
