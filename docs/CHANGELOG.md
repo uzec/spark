@@ -1,5 +1,41 @@
 # Changelog
 
+## Beta 4: Implement the three servers
+
+- **Server storage records its own shape** (new crate `server/spark-store`, `Db`; layer 9, zone `io`)
+  - In-memory tables whose rows carry named fields; every write records its field names, and `Db::inventory` lists every field ever written, deleted rows included.
+  - `put_if_absent` is the one write-once primitive (content names, spent tokens, spent vouchers).
+  - Each service is an in-process `handle(Request) -> Response` over its own `Db`; none listens on a network yet.
+- **Keyring service implemented** (`server/spark-keyring-server`, `Keyring::handle`)
+  - Authentication is stateless: the challenge is an HMAC of the address and the current minute under a server secret, the address must be the hash of the presented key, and the signature must verify over the current challenge. The caller sets the minute (`set_minute`); the service reads no clock.
+  - One snapshot and an indexed delta list per address; a new snapshot drops the deltas, an append reports `compact` from the 64th delta on, and bytes that are not a chunk are refused.
+  - Quota starts at 1 MiB per key (`FREE_QUOTA`); token withdrawal debits it, and `CreditRefund` credits back a caller-stated amount against a voucher that is only checked against the spent list. Requests are counted per address per minute; no limit is enforced.
+  - Withdrawn tokens are placeholder strings containing the address in hex (`token-{addr}-{n}`); RFC 9474 blind RSA is deferred to stage 8.
+- **Content service implemented, with no accounts** (`server/spark-content-server`, `Content::handle`)
+  - Names are write-once; a taken room-chunk name is refused (`NameTaken`) so the losing commit-lane writer moves to the next seq.
+  - Every `Put` spends its token before any other check, so a refused upload (including a `NameTaken` commit-lane loser) costs it too; a duplicate media upload gets a receipt and the same `Stored` response as a fresh one.
+  - A media name must equal `SHA-256(chunk)` (`NameMismatch` otherwise); other kinds' names are accepted as claimed.
+  - `Release` frees a chunk when its receipt count reaches zero and returns a refund voucher; `Delete` removes a room-log chunk and its receipts outright and is refused for other kinds.
+  - `Get`, `Head` and `Delete` take only the name; `Release` takes the name and a receipt.
+  - Tokens are only checked against the spent list, not verified; receipts and vouchers are counter-based stand-ins, and the receipt is stored as-is in the `receipt_hash` field.
+- **Issuer implemented** (`server/spark-issuer`, `Issuer::handle`)
+  - Names resolve by exact match only; registering takes 1–64 ASCII letters, digits or `-`, refuses a held name, and spends a voucher.
+  - A transfer signed by the current holder over the name and new key overwrites the mapping and keeps the paid-until day; no history is kept.
+  - `BlindSign` spends a voucher and counts the issuance but returns a placeholder, not a signature (RFC 9474 deferred to stage 10); vouchers are only checked against the spent list.
+- **Workspace marked unpublishable** (`Cargo.toml`: `publish = false`, inherited by every crate)
+- **The reproducibility check hashes with `sha256sum` when present, `shasum` otherwise** (`scripts/verify-reproducible.sh`)
+- **cargo-deny config admits the OpenMLS tree** (`deny.toml`)
+  - `MPL-2.0` allowed, for `hpke-rs` and its backends.
+  - `RUSTSEC-2026-0173` (`proc-macro-error2` unmaintained) ignored by ID; it is reached only through the dev-dependency `openmls_rust_crypto`.
+  - `allow-wildcard-paths = true`, so version-less workspace path dependencies pass the wildcard ban.
+- **The invariant harness depends on the crates it audits, as dev-dependencies only** (`crates/spark-invariants/Cargo.toml`): its `[dependencies]` stay empty.
+- Measured: 2026-08-31, `scripts/verify-reproducible.sh`, two release builds: 128 → 130 artifacts byte-identical (README "Status").
+- Tests added: 13
+  - gate 5, one in-process session through all three services (6): a stored field outside `docs/permitted-knowledge.toml`, `server/*-schema.toml` drifting from what the code writes in either direction (for the tables the session writes; `BlindSign` is not exercised), plaintext on any server, an account address or key in the content store, a keyring-service row naming two accounts, the server's address derivation drifting from the client's, a wrong key or stale challenge authenticating.
+  - content-service rules (7): an overwritable name, a discounted or distinguishable duplicate upload, a reusable token, a forged media name, media freed while held or room chunks surviving deletion, reads that require anything.
+- Docs: README.md — Status (stage 5 of 12, gate 5) and a new "The three services" section.
+- Total: 6 .rs files changed (3 new), +1705 / −9 lines; data and config files: `deny.toml`, `scripts/verify-reproducible.sh`, `docs/layering.toml`; dependencies unchanged; tests: 63 → 76 (`cargo test --workspace` all passing).
+
 ## Beta 3: Add chunk format, keyring and rooms
 
 - **Chunk format implemented** (`spark-chunk`; `Chunk`, `media`, `room`, `LaneId`; `docs/PROTOCOL.md` §3–4)
