@@ -1,5 +1,41 @@
 # Changelog
 
+## Beta 3: Add chunk format, keyring and rooms
+
+- **Chunk format implemented** (`spark-chunk`; `Chunk`, `media`, `room`, `LaneId`; `docs/PROTOCOL.md` §3–4)
+  - A chunk is a 32-byte header (magic, version, kind, nonce) used as AAD, then ciphertext; nothing else sits outside the AEAD, the caller of `Chunk::seal` supplies the nonce, and a non-zero reserved flags field is rejected.
+  - Media is convergent: key and nonce derive from the file's hash, and the name is `SHA-256(chunk)`, which the store can verify without a key.
+  - Room-log chunks are named `HMAC(room_root, lane ‖ seq)`, with key and nonce derived from the same slot; the store cannot verify the name and an outsider cannot compute it.
+  - A room has one commit lane and one message lane per member, keyed by identity key (MLS leaf indices are recycled, so two members could land on one lane).
+- **Chunk AEAD and naming MAC added** (`spark-crypto`; `aead`, `mac`)
+  - XChaCha20-Poly1305 (chosen over AES-256-GCM for the 24-byte nonce, since room-chunk nonces are derived); every open failure is the single `AeadError::NotAuthentic`, and plaintext comes back zeroizing.
+  - HMAC-SHA256 over several parts (`hmac_sha256_parts`), for room-chunk names.
+  - `Secret` serializes only behind the opt-in `serde` feature, which only `spark-keyring` enables.
+- **Keyring is a sealed snapshot plus append-only sealed deltas** (`spark-keyring`; `Keyring`, `Delta`; contents per `docs/PROTOCOL.md` §8)
+  - Both are `Kind::Keyring` chunks under the seed-derived keyring key, postcard-encoded after a tag byte, so a delta opened as a snapshot fails instead of decoding; `Keyring::restore` rebuilds from a snapshot and its deltas.
+  - Every delta is idempotent, and `AdvanceHead` applies as a maximum, so a replayed or late head advance cannot rewind a lane.
+  - `COMPACT_AFTER = 64` is declared; nothing compacts yet.
+  - `Debug` prints the version, counts and bytes held, never room roots.
+- **Rooms: the F4 owner policy on OpenMLS** (`spark-mls`; `Room`, `OwnerSet`; README "Rooms")
+  - OpenMLS 0.9 with ciphersuite `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`; the provider (entropy, crypto backend, storage) is a parameter of every MLS operation, so the crate stays `pure`.
+  - The owner set is a group context extension (`OWNERS_EXT = 0xff5b`), so every owner change is a commit ordered by MLS; joining a group without one fails (`OwnerSetError::Missing`).
+  - The MLS signature key and credential are the Spark identity key (`signer_for`).
+  - Only owners add, remove, appoint and dismiss; the last owner cannot leave, be dismissed or be removed. `dissolve` is for the sole owner, returns the room root for deleting the room's chunks, and sends nothing to members.
+  - `Room::join` takes the room root as a parameter (MLS gives a joiner no pre-join history, so a member re-shares it out of band).
+  - `Room::leave` returns a proposal; the departure takes effect when an owner calls `commit_pending`.
+  - Removing an owner makes two commits, the removal and then the owner-set update, and `remove_member` returns only the second (its doc comment says one commit).
+- **Zone bans check shipping dependencies only** (`spark-invariants`; `check_layering`, `cargo_shipping_deps`)
+  - Dev- and build-dependencies are exempt from the `pure` and `boundary` bans but still count in the dependency-graph checks; every dev-only exemption from the `pure` ban list is named in `tests/layering.rs` (only `spark-mls` → `openmls_rust_crypto`).
+  - `docs/layering.toml` bans `getrandom`, `rand`, `rand_core`, `openmls_rust_crypto` and `openmls_memory_storage` in `pure` crates (entropy is a parameter everywhere below the I/O line).
+- Measured: 2026-08-31, `scripts/verify-reproducible.sh`, two release builds: 65 → 128 artifacts byte-identical (README "Status").
+- Tests added: 33
+  - chunk format (16): a tampered or relabelled chunk opening, malformed or reserved-flag chunks getting past the boundary, a header carrying more than kind and nonce, identical files not converging on one chunk, a media name the store cannot verify, room names or keys that repeat across slots or can be computed without the root, lanes keyed by position.
+  - gate 3, recovery from the seed alone (6): history that needs more than the 24 words, plaintext on either server, a wrong seed opening anything, a guessed sentence locating its chunk, replayed deltas changing the keyring or a late head advance rewinding a lane, a delta opening as a snapshot.
+  - gate 4, rooms (10): members diverging, a removed member reading on or staying an owner, the last owner leaving, an owner unable to leave once another owner exists, a non-owner managing the room, a 1:1 needing its own path, an MLS leaf that is not its Spark identity, a malformed or non-canonical owner set.
+  - layering (1): an unlisted dev-only exception to the zone bans.
+- Docs: README.md — Status (stage 4 of 12, gates 3 and 4) and new sections "The envelope" and "Rooms".
+- Total: 22 .rs files changed (14 new), +2720 / −57 lines; data and config files: `docs/layering.toml`; dependencies: added `chacha20poly1305` 0.10, `hmac` 0.12 and optional `serde` 1 (`spark-crypto`), `serde` 1 and `postcard` 1 (`spark-keyring`), `openmls` 0.9, `openmls_traits` 0.6, `openmls_basic_credential` 0.6 and dev-only `openmls_rust_crypto` 0.6 (`spark-mls`); `spark-chunk` and `spark-keyring` use `zeroize` 1 directly (already in the graph); tests: 30 → 63 (`cargo test --workspace` all passing).
+
 ## Beta 2: Derive identity from the seed
 
 - **Identity derived from the seed alone** (`spark-identity`, `Identity`)
