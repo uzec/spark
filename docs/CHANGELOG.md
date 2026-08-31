@@ -1,5 +1,12 @@
 # Changelog
 
+## Beta 1: Correct the cargo-deny config
+
+- **cargo-deny config corrected** (`deny.toml`)
+  - `AGPL-3.0-or-later`, the workspace's own license, is on the license allow list (only `AGPL-3.0` was).
+  - The empty `[bans.skip-tree]` table is removed.
+- Total: No code changed; data and config files: `deny.toml`; dependencies unchanged; tests: 14 → 14 (`cargo test --workspace` all passing).
+
 ## Beta 0: Add workspace skeleton and invariant harness
 
 - **Workspace skeleton: 15 crates, all stubs except the harness** (`Cargo.toml`, `crates/`, `server/`)
