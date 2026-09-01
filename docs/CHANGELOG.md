@@ -1,5 +1,62 @@
 # Changelog
 
+## Beta 5: Add ordering, blind tokens and Tor routing
+
+- **Application messages are archived under the room chunk's own AEAD and signed by the sender** (`spark-sync::entry`, `Payload::Application(Signed)`) (`docs/PROTOCOL.md` §5 had `Application(MlsMessageOut)`: MLS deletes each sender-ratchet key as it is used, so an archive of MLS ciphertexts could not be read after a restore, even by its owner; §5.0)
+  - The signature, by the identity key that is also the MLS credential, covers `spark/v1/msg`, lane, seq, epoch and body, so a message cannot be replayed into another slot; `Entry::decode` also rejects an entry whose declared slot differs from the one it was fetched from.
+  - Commits stay MLS ciphertexts (`Payload::Commit`), consumed live and never replayed from the archive.
+  - Forward secrecy no longer covers the archive: anyone holding the seed can read all history.
+- **The archive root rotates with every MLS epoch; a keyring holds one generation per epoch** (`spark-mls::Room::root`, `spark_keyring::Generation`) (with messages under the chunk AEAD alone, a root fixed at room creation would let a removed member derive the names of, and decrypt, everything written after they left)
+  - The root is the MLS exporter secret under `spark/v1/room-root`, derived by every member; `Room::create` and `Room::join` no longer take a root, and only past generations need re-sharing to a late joiner.
+  - A keyring room holds its generations (epoch, root, lane heads) oldest first; `Delta::OpenGeneration` adds one and never overwrites an epoch already recorded, and `Delta::AdvanceHead` names the epoch.
+  - Lane heads are per generation and sequence numbers restart at zero in each; `Keyring::head` reads the newest generation and `head_in` a given epoch, and an `AdvanceHead` for an epoch not yet opened is ignored.
+  - `Dissolution` carries the generation count instead of the root.
+  - The keyring has a field for serialized MLS group state (`Room::mls_state`, `Delta::SetMlsState`); nothing writes it yet.
+- **Total order, vector clocks and the outbox** (`spark-sync`: `total_order`, `Clock`, `Outbox`, `plan`) (was a stub)
+  - `total_order` sorts by epoch, then causally by vector clock, then by lane bytes and seq for concurrent writes, as a deterministic topological sort; a causal cycle from a hostile client falls back to lane/seq order instead of hanging.
+  - `Outbox::reserve` returns the slot reservation together with the `AdvanceHead` delta to persist before sealing, and an abandoned slot is never handed out again; `room::seal` itself still takes a bare `Slot`.
+  - `plan` lists the next `probe_ahead` slots past the known head in each lane, as single names (requests are meant to carry one name each).
+  - spark-sync no longer depends on spark-mls: payloads stay opaque bytes, which keeps the order a pure function (`docs/layering.toml`).
+- **Storage tokens are RFC 9474 blind RSA** (`spark-crypto::blind`, `spark-tokens`, keyring and content services) (the placeholder `token-{addr}-{n}` embedded the address, and the content store kept each spent token whole)
+  - `spark-crypto::blind` wraps `blind-rsa-signatures` as RSABSSA-SHA384-PSS-Randomized with a 2048-bit modulus; the signed message (`TokenClaim`) is a client-chosen 32-byte serial plus a power-of-two size class with a 1 KiB floor.
+  - `spark-tokens::begin` blinds a batch and `finish` unblinds it, consuming the `Withdrawal`, so a blinding secret cannot be used twice.
+  - Keyring service: `WithdrawTokens` takes blinded messages and a size class (10–40), debits 2^class bytes per token from the media quota and returns blind signatures; `GetIssuerKey` serves the public key without authentication.
+  - Content service: `Put` carries the claim and token, verifies the signature before spending the serial (`Refusal::BadToken`), records only the client-chosen serial, and refuses a chunk larger than the size class (`Refusal::TooLarge`); it holds only the issuer's public key.
+  - RUSTSEC-2023-0071 (Marvin Attack: `rsa` is not constant-time, and the keyring service signs on a server) is ignored in `deny.toml` for development and listed under README "Blocking before launch" as not accepted for launch.
+- **Contact requests and invites** (`spark_identity::reach`; keyring service `PutRequest`, `GetRequests`, `DropRequest`)
+  - An invite is address, KEM key and a 16-byte invite secret, encoded as hex with a 4-byte checksum, so a mistyped one fails (`InviteError::BadChecksum`) rather than resolving to another address.
+  - A request is sealed to the recipient's KEM key under an ephemeral X25519 key and carries the sender's public identity, a note and optionally the invite secret; `open_request` marks it `invited` only when the secret matches, and a wrong secret is not an error.
+  - The keyring service holds up to 64 requests per address (`MAX_PENDING`); `PutRequest` is unauthenticated and answers `RequestTaken` whether the request was stored, dropped for a full tray or a reused token, or sent to an address that does not exist, and `DropRequest` notifies nobody.
+  - The request's token is only recorded as a spent serial, not verified against the issuer key.
+  - `server/keyring-schema.toml` gains the `request` table, and `docs/permitted-knowledge.toml` lists `request_index` and `request_bytes` for the keyring service (it sees the recipient at write time; `docs/PROTOCOL.md` §9.5).
+- **Names resolve to the full public identity** (`spark-issuer`: `Register`, `Transfer`, `Resolved`): 64 bytes, the signing key then the KEM key (was the 32-byte signing key), so a resolved name is enough to seal a request; `Transfer` checks the holder's signature with the first 32 bytes.
+- **Key-migration attestation** (`spark_identity::reach::Migration`): the old key signs `spark/v1/migrate` followed by the old and new keys; `Migration::verify` checks it locally, with no server state.
+- **Media is sealed only after metadata stripping** (`spark-chunk::scrub`, `media::seal`)
+  - `scrub` drops every JPEG APPn and COM segment and every PNG chunk outside a seven-chunk allow-list, walking container structure only.
+  - GIF, RIFF (WebP, WAV, AVI), MP4/HEIC, TIFF and Matroska files are refused (`ScrubError::UnknownFormat`), as are empty input (`Empty`) and a JPEG or PNG that ends inside a segment or chunk (`Truncated`); other bytes pass through as `Format::Opaque`.
+  - `media::seal` and `media::capability` take a `Scrubbed`, which only `scrub` constructs; `seal_raw` and `capability_raw` take raw bytes for data Spark produces itself.
+  - Two copies of a photo that differ only in metadata produce one chunk.
+- **Traffic-class routing over Tor** (`spark-transport`: `Transport::open`, `Mode`, `Class`, `socks::connect`) (was a stub)
+  - `Mode` is `AlwaysOn`, `AlwaysOff` or `TextOverTor` (the default: control and text over Tor, media direct), and `open` takes the `Class` as a required argument.
+  - SOCKS5 sends the hostname for the proxy to resolve (`ATYP=0x03`) and uses a different username per request for Tor's `IsolateSOCKSAuth`; a proxy that refuses username/password is refused (`SocksError::NoIsolation`) rather than falling back to no-auth.
+  - Every successful connection is recorded in a `Ledger` (class, host, port, via Tor), which gate 9 checks; `set_mode` does not clear it.
+  - Connections go through a caller-supplied `Connector`; the crate has no TCP implementation yet (only the tests' fakes), and no WebSocket framing or TLS (README "Tor").
+- **The entropy ban for `pure` crates moved from the manifest to the source** (`docs/layering.toml`) (`blind-rsa-signatures` brings in `rand_core` and, through `rand`, `getrandom`)
+  - `getrandom` and `rand_core` left `banned_in_pure`.
+  - `OsRng`, `thread_rng`, `rand::random`, `from_entropy()` and `getrandom::` joined `pure_source.banned_paths`.
+- Measured: 2026-09-01, `scripts/verify-reproducible.sh` over two builds: 130 → 150 artifacts byte-identical (README Status).
+- Tests added: 62
+  - gate 6 recovery (5): a restore that misses a generation or reorders history, plaintext or graph edges in the server databases, a late joiner reading earlier history, a wrong seed recovering anything.
+  - gate 7 reachability (9): name enumeration, reaching someone without acceptance, a sender learning a request's fate, mistyped invites, forged migrations.
+  - gate 8 storage (8): deduplication and charging, per-member copies of room history, receipts lost on restore, dissolve sparing room chunks or freeing shared media, the content store or a refund linking uploads to accounts, quota overrun, leaving a room releasing its uploads from quota.
+  - spark-transport routing, gate 9 (10): direct connections in always-on mode, non-media direct connections in mixed mode, local name resolution, shared circuits, a no-auth fallback.
+  - spark-sync ordering (14): history depending on arrival order, causality or epoch violations, a causal cycle hanging, slot replay, clock rewind, slot reuse, unverified authorship.
+  - spark-chunk scrub (8): metadata surviving a JPEG or PNG send, an unknown format passed through, a truncated file accepted.
+  - spark-crypto blind (5): a token verifying for another message or issuer, linkable tokens, a public key that does not round-trip.
+  - spark-mls rooms (3): members deriving different roots, a root that does not rotate, a removed member deriving the next one.
+- Docs: README.md Status (stage 5 → 9 of 12, gates 6–9) and new sections Generations, Tor, Metadata stripping, Blocking before launch; `docs/PROTOCOL.md` §5 (`Payload` grammar) and new §5.0.
+- Total: 36 .rs files changed (17 new), +4815 / −179 lines; data and config files: `deny.toml`, `docs/layering.toml`, `docs/permitted-knowledge.toml`, `server/keyring-schema.toml`; dependencies: added `blind-rsa-signatures` 0.17 (`spark-crypto`; brings in `rsa` 0.10.0-rc.18); `spark-sync` uses `serde` and `postcard` directly; tests: 76 → 138 (`cargo test --workspace` all passing).
+
 ## Beta 4: Implement the three servers
 
 - **Server storage records its own shape** (new crate `server/spark-store`, `Db`; layer 9, zone `io`)
