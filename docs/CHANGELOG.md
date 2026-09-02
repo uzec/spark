@@ -1,5 +1,57 @@
 # Changelog
 
+## Beta 6: Run the client end to end in process
+
+- **The client works end to end against in-process services** (`spark-client`: `Client`, `services::Services`; was a stub)
+  - `Client` opens an account from its recovery phrase (one call for a new account and a restore) and covers rooms, invitations by key package, text messages and shared files. It reaches the three services only through the `Services` trait, whose one implementation is the in-process `wiring::Local` in `spark-cli`; there is no network binding (README "Status").
+  - A restored client gets back the MLS group state as well as the archive secrets: the provider's storage is written into the keyring after creating, inviting or joining (`save_mls`), so the client knows who is in each room and which lanes to read.
+  - `sync` keeps no read cursor: it resumes from the history held in memory and probes each member's lane forward until `probe_ahead` consecutive misses, one chunk name per request. Entries whose signature does not verify are dropped.
+  - Every keyring change is written as a whole snapshot. `put_delta`, name resolution, contact requests and receipt release are in the `Services` trait, but no `Client` method calls them yet.
+- **The CLI runs a two-account demo against in-process services and generates recovery phrases** (`spark-cli`: `main.rs`, `wiring.rs`)
+  - `demo` runs all three services in one process, has two accounts hold a conversation through `Client`, prints both views and how many bytes each service holds, and exits 1 if any message plaintext is found in a service's storage.
+  - `new` generates a recovery phrase from OS entropy and prints the address it derives.
+  - `spark-cli` moves to layer 11, zone `io` (was layer 6, `boundary`) and may depend on the three server crates (`docs/layering.toml`).
+  - `main.rs` no longer has `#![forbid(unsafe_code)]`.
+- **The keyring holds a write cursor and no read cursor** (`spark-keyring`: `Generation::my_next`, `Delta::ReserveSlot`)
+  - `Generation.heads` (highest sequence read, per lane) is replaced by `my_next`, the next slot this account will write; `Delta::AdvanceHead` becomes `Delta::ReserveSlot`, still applied as a maximum, and `Outbox::reserve` emits it. (A read cursor kept in the keyring would survive a wipe while the messages behind it did not, so a restored client would resume past history it never fetched.)
+  - MLS state is one account-wide blob (`Keyring::mls_state`, `Delta::SetMlsState(Vec<u8>)`) instead of one per room; each room keeps `mls_group_id` to find its group in it.
+  - Gate 6's restore probes each lane forward from slot 0 instead of reading `heads` from the keyring.
+- **MLS key packages and group ids cross the crate boundary as bytes** (`spark-mls`: `publish_key_package`, `Room::add_member_bytes`, `Room::load`)
+  - Key packages travel as bytes, serialized inside an `MlsMessageOut`, so callers above `spark-mls` need no openmls message types (the client still holds the openmls provider and its storage); `add_member_bytes` validates a package's signature and lifetime before adding the member.
+  - `Room::load` reopens a group from restored provider storage by its group id.
+- **Names are bought with verified blind vouchers, and expire** (`spark-issuer`; `spark-crypto::blind`: `VoucherClaim`, `Grant`)
+  - `Request::Purchase` replaces `BlindSign` (which returned a placeholder `blindsig:` signature): the issuer marks the payment reference spent (`payment_spent` table) and blind-signs the voucher claim under its own RSA key (`Request::IssuerKey` publishes it), separate from the keyring service's token key.
+  - `Register` and `Renew` verify the voucher before spending its serial and require its tier to match the name's (premium means one or two characters, `is_premium`). (Voucher bytes used to be recorded as spent without any verification.)
+  - The only amount check refuses zero, after the payment reference is already marked spent: nothing checks the payment reference against a chain or the amount against `VoucherClaim::price`, and nothing redeems a `Grant::Storage` voucher yet.
+  - A name is paid through `today + 30 × months` (was a caller-supplied `paid_until_day`, and names never lapsed). `Resolve` takes today's date and answers through the 10th day after the paid-through day (`GRACE_DAYS`); after that `Register` sells the name again and `Renew` is refused. `Renew` extends from the later of the paid-through day and today.
+  - The tier is stored per name (`name_tier`) and kept across a transfer; `name_tier` and `spent_payment_ref` join the issuer's permitted fields (`docs/permitted-knowledge.toml`, `server/issuer-schema.toml`).
+- **Paced entry points and signing-key rotation against RUSTSEC-2023-0071** (`spark-crypto`: `pace`, `KeySet`, `verify_any`; `handle_paced` on the keyring service and the issuer)
+  - `handle_paced` holds each response until the next whole 50 ms tick (`Pacing::DEFAULT`) and counts requests that ran past one tick (`pacing_overruns`); the clock is the `Clock` trait. No real `Clock` implementation exists yet, and the CLI calls the unpaced `handle`.
+  - Both signing services keep the current and the previous key (`KeySet`), so a token or voucher still verifies through one rotation (`rotate_issuer_key`, `rotate_signing_key`); `verify_any` checks every accepted key rather than stopping at a match.
+  - The content service takes a list of token keys (`Content::with_keys`), fixed at construction, so it does not follow a later rotation of the keyring service's key.
+  - `deny.toml` still ignores the advisory; its reason now cites these mitigations instead of "not accepted for launch".
+- **Cover traffic: a fixed transmit schedule** (`spark-transport::hysteria`)
+  - `Hysteria::tick` returns exactly one 4096-byte frame per call whether or not anything is queued (`INTERVAL_SECS` sets one call per 60 s; nothing drives it yet); a message longer than a frame splits across slots (`Reassembler` rebuilds it), and media is refused.
+  - `enable` refuses on iOS with the sentence to show the user, and returns a schedule on desktop and Android. (The mobile spike has not been run, so iOS is treated as unable.)
+  - Not connected to `Transport` or the client yet.
+- **Push registers only when switched on** (`spark-transport::push`)
+  - `register` takes the platform's token-minting call as a closure and does not call it when the setting is off.
+  - The setting is on by default and carries the warning for each state (`Setting::warning`); the wake-up payload is empty (`Wake`), and a token's `Debug` output is redacted.
+  - No service delivers pushes; W2 records why none should be built yet.
+- **Threat register, checked by gate 12** (`docs/threats.toml`, `spark-invariants/tests/gate12_threats.rs`)
+  - W1, W4 and W6 are mitigated; W2, W3, W5 and W7 are accepted. Each mitigated threat names evidence tests, and every cited test must exist (W3 cites none); every threat states what remains after the mitigation and where the user is told.
+  - W2 records that push on by default (`docs/SPARK-SPEC.md` D3) cannot coexist with servers holding no real-world identifiers (`docs/SPARK-BUILD-NOTES.md` §2), and that no delivery service is to be built until that is decided.
+  - `toml_lite` reads multi-line basic strings.
+- Tests added: 59
+  - client end to end (7, `spark-cli/tests/end_to_end.rs`): layers that are each correct failing once wired together — message order, the two members' views disagreeing, recovery from the phrase, plaintext or file metadata reaching a server.
+  - gate 10, names and vouchers (13): a payment, voucher or name becoming linkable or reusable, forged or wrong-tier vouchers, a transfer record, expiry touching quota, wrong grace and renewal arithmetic.
+  - gate 11, cover traffic (10): idle and busy captures differing in count, size or timing; media in the stream; iOS offered the mode.
+  - gate 12, threat register (8): a threat left unresolved, evidence naming a test that does not exist, a missing residual or user statement.
+  - pacing and key rotation (15, `spark-crypto` and `marvin_pacing.rs`): response time following the work, overruns going uncounted, pacing changing answers, a rotation invalidating tokens or vouchers already held.
+  - push (6): the platform being asked for a token while push is off, a token in debug output, content in the wake-up.
+- Docs: README.md — "Status" rewritten (all twelve stages, `spark demo`, no network yet, nothing run on a phone), Gate 10–12 paragraphs added, new "Push" and "Cover traffic" sections, "Blocking before launch" replaced by "Known risk: RUSTSEC-2023-0071".
+- Total: 35 .rs files changed (14 new), +4447 / −194 lines; data and config files: `docs/threats.toml` (new), `docs/layering.toml`, `docs/permitted-knowledge.toml`, `server/issuer-schema.toml`, `deny.toml`; dependencies: no new crates (`spark-client` uses `openmls_rust_crypto`, `openmls_traits`, `openmls_memory_storage` and `postcard` directly, `spark-cli` uses `getrandom`); tests: 138 → 197 (`cargo test --workspace` all passing).
+
 ## Beta 5: Add ordering, blind tokens and Tor routing
 
 - **Application messages are archived under the room chunk's own AEAD and signed by the sender** (`spark-sync::entry`, `Payload::Application(Signed)`) (`docs/PROTOCOL.md` §5 had `Application(MlsMessageOut)`: MLS deletes each sender-ratchet key as it is used, so an archive of MLS ciphertexts could not be read after a restore, even by its owner; §5.0)
