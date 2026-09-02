@@ -1,5 +1,32 @@
 # Changelog
 
+## Beta 7: Connect client and servers over TCP
+
+- **The client reaches the three services over TCP** (`spark-cli` `remote::Remote`, `serve`; `spark-transport::Channel`) (`Services` had only the in-process implementation)
+  - `Remote` is a second `Services` implementation: one connection per service, TLS then WebSocket, speaking `spark-wire`; `wiring::Local` stays for in-process use.
+  - Each service listens on its own TCP port with a thread per connection; a frame that does not decode ends that connection without a reply.
+  - `Channel` carries frames as WebSocket binary messages over any `Read + Write` stream, synchronously; a response with a different `req_id` is discarded and text messages are ignored.
+- **New crate `spark-wire`: the wire format of `docs/PROTOCOL.md` §6** (`crates/spark-wire`, layer 2, `pure`)
+  - `req_id: u32le || opcode: u8 || payload` with a postcard payload; frames shorter than the 5-byte header or over 16 MiB (`MAX_FRAME`) are refused, and a frame whose opcode disagrees with its decoded body is rejected (`OpcodeMismatch`).
+  - Per-service request and response enums are separate from the servers' own `Request` types; each server converts in a new `wire.rs` (`handle_wire`), where a wrong-length key or signature is refused (keyring `BadAuth`, issuer `BadName`).
+  - The issuer protocol has no listing operation, and no content operation carries an identity.
+- **TLS pinned to the server's public key instead of the WebPKI** (`spark-transport::tls`, `Pin`)
+  - The pin is SHA-256 of the certificate's SubjectPublicKeyInfo, so a certificate renewed over the same key keeps it; the verifier ignores name, chain and dates, compares against the pin set in constant time, and leaves handshake signature checks to rustls.
+  - An empty pin set is refused (`TlsError::NoPins`), and session resumption is off.
+  - Servers present a self-signed certificate generated at startup (`certs::generate`), so the pin changes on every restart.
+- **`spark serve` and `spark remote-demo` added** (`spark-cli` `main.rs`)
+  - `serve` runs the three services on 127.0.0.1, ports 9310–9312 unless given, and prints the pin.
+  - `remote-demo` runs the two-account conversation of `demo` over loopback sockets.
+- **Reproducibility check copes with TLS's C code and the linker build ID** (`scripts/build-repro.sh`, `scripts/verify-reproducible.sh`) (gate 1 failed once TLS arrived: Apple's linker derives `LC_UUID` from input paths)
+  - C, C++ and assembly built through `cc` (for `ring`) get `-ffile-prefix-map` for the build, source and cargo-home paths, as a precaution (no such path was found in the output).
+  - On Linux the build ID is dropped (`--build-id=none`); on macOS, where dyld will not run a Mach-O without `LC_UUID`, the comparison zeroes `LC_UUID` and the ad-hoc signature before hashing (through `python3`), and the PASS line says so.
+- Measured: 2026-09-02, `scripts/verify-reproducible.sh` (README quick-start figure; platform not recorded): 193 artifacts identical across two builds (150 before).
+- Tests added: 20
+  - wire format (10): an encoding that drifts from §6 or from postcard's variant tag, a lying-header or bad-length frame being accepted, an issuer operation that could enumerate names, a content operation carrying an identity.
+  - client over TCP and TLS pinning (10): the networked client behaving differently from the in-process one, a malformed connection taking a server down, a client connecting to a server whose key it has not pinned or with an empty pin set, a server presenting a certificate it holds no key for, a plaintext client completing a handshake against a TLS listener, a pin that does not survive its hex form or certificate renewal.
+- Docs: `README.md` quick start (`remote-demo`, `serve`, counts), Status ("There is still no network" replaced by the network and TLS paragraphs), new sections "The wire" and "TLS, and why not the WebPKI".
+- Total: 20 .rs files changed (14 new), +2332 / −1 lines; data and config files: `docs/layering.toml`, `scripts/build-repro.sh`, `scripts/verify-reproducible.sh`; dependencies: added `tungstenite` 0.30, `rustls` 0.23 (`ring`), `rustls-pki-types` 1, `x509-cert` 0.2, `rcgen` 0.14; tests: 197 → 217 (`cargo test --workspace` all passing).
+
 ## Beta 6: Run the client end to end in process
 
 - **The client works end to end against in-process services** (`spark-client`: `Client`, `services::Services`; was a stub)
