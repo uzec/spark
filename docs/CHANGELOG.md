@@ -1,5 +1,32 @@
 # Changelog
 
+## Beta 8: Route every connection; add cover traffic
+
+- **Every client connection goes through the routing layer** (`spark-cli` `remote::Remote::connect_via`, `spark-transport::TcpConnector`) (the routing, SOCKS5 and traffic classes passed gate 9 in `spark-transport` while the real client called `TcpStream::connect`, so no client connection could go over Tor)
+  - Each connection is opened by `Transport::open` for its traffic class (keyring and issuer as `Control`) and TLS wraps the result; `Remote::ledger()` exposes every connection and whether it went over Tor.
+  - `Remote::connect` is replaced by `connect_via`, which requires the Tor `Mode`, the `Cover` setting and the SOCKS5 proxy; no constructor picks a mode.
+- **The content service gets two connections, room text and media** (`spark-cli` `remote::Remote`; `spark-client::ContentService`, `Client::traffic_class`)
+  - `put`, `get` and `release` take a traffic `Class`: room-log chunks go as `Text` (over Tor in the default mode), media as `Media` (direct); the in-process `wiring::Local` ignores it.
+  - `Remote::content_calls()` counts the requests each connection actually carried, and `Client::services()` exposes the services so a caller can read these counts and the ledger.
+- **Cover traffic on a live connection, off by default** (`spark-transport::paced::Paced`, `spark-cli` `remote::Cover`, `serve::paced_session`)
+  - With `Cover::Every(interval)`, a request on a non-media connection waits for the next slot and goes out inside a uniform `hysteria` frame; the connection sends one frame per slot (a dummy when nothing is queued) until the reply is complete. Nothing drives slots between requests, so an idle client sends nothing. `Remote::cover_slots()` counts the slots sent. Media connections are never paced.
+  - The server answers each received cover frame with exactly one frame of the same size (a reply, part of one, or a dummy); a connection is paced if its first message is exactly one cover frame, and stays so.
+  - The slot clock is a `Ticker` parameter (`RealTicker`, default F12's 60 s; `Immediate` for tests).
+  - `docs/threats.toml` cites the live-connection tests as evidence for the cover-traffic threat and records that, off by default, the threat is unmitigated for anyone who does not turn it on.
+- **`spark remote-demo` takes `--cover [seconds]` and reports routing** (`spark-cli` `main.rs`): runs with Tor off and prints the route of each of one client's connections, its text/media request split and the number of paced transmissions.
+- **Blind signing's private-key exponentiation no longer runs in `rsa`** (`spark-crypto::blind::IssuerKey::blind_sign`, `blind::ct`) (RUSTSEC-2023-0071, the Marvin Attack: `rsa` is not constant-time and has no patched version)
+  - `s = m^d mod n` runs on `crypto-bigint`'s constant-time modular exponentiation at the modulus's full precision; PSS encoding, blinding, unblinding and verification stay in `blind-rsa-signatures`, and signatures are byte-identical to its output.
+  - Each signature is re-encrypted under `e` (variable-time, bounded by `e`'s bit length) and compared with the input before it is returned.
+  - A source check fails if anything other than `components()` is called on the library's secret key, if the variable-time path is given anything but `e`, or if the private-key exponentiation is bounded by the exponent's length; the `deny.toml` ignore for RUSTSEC-2023-0071 now rests on it and on the reference-comparison test. Pacing and key rotation stay as defence in depth.
+- Measured: 2026-09-02, release build (README): 3.1 ms per blind signature with the re-encryption check variable-time (6.1 ms with it constant-time too), inside the 50 ms pacing tick.
+- Tests added: 13
+  - cover traffic on a live connection (4): a paced connection unable to carry a request, transmissions of uneven size in either direction, idle and busy connections that differ on the socket, media travelling in the paced stream.
+  - routing of the real client (4): a direct connection or a shared circuit under always-on Tor, anything but media going direct in the default mode, room text and media sharing a connection, a paced client unable to hold a conversation or a `Cover` setting accepted and ignored.
+  - constant-time blind signing (4): signatures that differ from `blind-rsa-signatures`, a short signature not padded to the modulus, a malformed blinded message being signed, an over-wide private exponent being truncated.
+  - Marvin source check (1): a secret-key operation routed back through `rsa`, the variable-time ladder given anything but `e`, or the private-key ladder bounded by the exponent's length.
+- Docs: `README.md` quick-start count, "Cover traffic" (live connection, off by default), new "Routing, and where it is actually applied", "Known risk: RUSTSEC-2023-0071" rewritten as "RUSTSEC-2023-0071, and what was done about it".
+- Total: 15 .rs files changed (2 new), +1645 / −55 lines; data and config files: `deny.toml`, `docs/threats.toml`; dependencies: added `crypto-bigint` 0.7 to `spark-crypto` (already in the graph through `rsa`); tests: 217 → 230 (`cargo test --workspace` all passing).
+
 ## Beta 7: Connect client and servers over TCP
 
 - **The client reaches the three services over TCP** (`spark-cli` `remote::Remote`, `serve`; `spark-transport::Channel`) (`Services` had only the in-process implementation)
