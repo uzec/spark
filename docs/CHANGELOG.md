@@ -1,5 +1,26 @@
 # Changelog
 
+## Beta 9: Add spark-net and FFI bindings
+
+- **New crate `spark-net` holds the networked client** (`crates/spark-net`, layer 6, `io`) (`Remote` lived in `spark-cli`, a binary with no lib target that links all three servers, so no other client could depend on it)
+  - `Remote` and `Cover` moved from `spark-cli/src/remote.rs` without behavior change; `spark-cli` and its network tests import them from `spark-net`.
+- **`spark_net::Session`: the client behind an API of strings, bytes and integers** (`spark-net/src/session.rs`)
+  - Wraps `Client<Remote>` so a caller handles none of `Mnemonic`, `Addr`, `ChunkName`, `Secret<32>`, `RoomId` or an RNG, types from the crates `docs/layering.toml` bans from the `boundary` zone.
+  - Draws OS entropy itself through `getrandom` and panics if the OS cannot supply it.
+  - `Config` takes Tor as `"off"` / `"text"` / `"on"` and cover traffic as seconds (0 = off); an unknown mode, a malformed pin or a proxy address without a port (required even with Tor off) is `BadConfig` before anything connects.
+  - Invitations cross as postcard bytes (`Invitation` gains serde derives); the bytes carry every past generation root, so they are secret.
+- **`spark-ffi` implemented as UniFFI bindings over `Session`** (`spark-ffi/src/lib.rs`, layer 7, `boundary`; was a placeholder constant)
+  - Exports a `Session` object with mirrored `Config`, `Note`, `Room` and `FileHandle` records and a flat seven-case `SessionError`; every method forwards, and a poisoned lock returns `Refused` instead of panicking across the boundary.
+  - Builds as `cdylib`, `staticlib` and `lib`, and depends only on `spark-net`, `uniffi` and `thiserror`.
+  - Not in the reproducibility comparison: `scripts/verify-reproducible.sh` is unchanged, skips `*.dylib` by name and hashes only executables and `.rlib`s, so neither `libspark_ffi.dylib` nor `libspark_ffi.a` is compared.
+- Measured:
+  - 2026-09-02, `scripts/verify-reproducible.sh` (README quick-start figure): 251 artifacts identical across two builds (193 before).
+  - 2026-09-02, `uniffi-bindgen` on the built library, run by hand (no script in the repository): Swift bindings generate and compile with `swiftc`; no app, device or background execution tested.
+- Tests added: 3
+  - FFI against a loopback deployment (3): a foreign caller unable to hold a conversation through `spark_ffi::Session`, malformed input panicking instead of being refused, a bad configuration reaching the network.
+- Docs: `README.md` Status ("no stubs left"; new paragraph on the FFI and the two blockers it removed; what was and was not verified for mobile) and quick-start counts.
+- Total: 7 .rs files changed (2 new), +845 / −18 lines; data and config files: `docs/layering.toml`; dependencies: added `uniffi` 0.29 (brings in 20 more packages) and `thiserror` 2 (already in the graph) to `spark-ffi`; tests: 230 → 233 (`cargo test --workspace` all passing).
+
 ## Beta 8: Route every connection; add cover traffic
 
 - **Every client connection goes through the routing layer** (`spark-cli` `remote::Remote::connect_via`, `spark-transport::TcpConnector`) (the routing, SOCKS5 and traffic classes passed gate 9 in `spark-transport` while the real client called `TcpStream::connect`, so no client connection could go over Tor)
