@@ -1,5 +1,108 @@
 # Changelog
 
+## Beta 10: Store server data in SQLite; add terminal client
+
+- **Servers store their data in SQLite, and each request commits before it is answered** (`spark-store` `Db`, `Transaction`; `handle` in the keyring, content and issuer services) (security review: further fixes)
+  - `Db` is a SQLite database in WAL mode with `synchronous=FULL` (was an in-memory map); `Db::new()` is an in-memory SQLite fixture, `Db::open()` the durable file.
+  - Each request runs in one `BEGIN IMMEDIATE` transaction under a per-service lock, so authorization spends, accounting and stored retry responses commit together; a request that does not finish rolls back.
+  - `Db::open` refuses a symlink, a non-regular file, or a database or parent directory with group/other permission bits, and creates the file 0600.
+  - Per-account reads of deltas and contact requests are indexed key-range queries (were a scan of every key in the table).
+- **`serve` keeps its data, keys and TLS pin across restarts** (`spark-cli` `cmd_serve`, `certs::persistent`; `spark-store::mint::Mint::persisted`)
+  - `serve --data-dir DIR` (default `spark-server-data`) keeps one SQLite file per service plus `tls.sqlite` in a directory that must be 0700 and not a symlink; an OS lock on `server.lock` refuses a second process on the same directory.
+  - Each database's `vault` table, outside the field inventory gate 5 audits, holds that service's secrets: the storage and refund denomination keys, the issuer's price keys with rotation state, the challenge secret, and in `tls.sqlite` the TLS certificate and key (keys and TLS identity were generated at each start, so the pin changed on every restart).
+  - For `serve` and `remote-demo`, the keyring challenge secret is random (was the constant `[0x5e; 32]`) and its clock is the real server minute (security review: production auth clock fixed at 1 by `set_minute(1)`); `demo` keeps both.
+  - `serve` takes no ports or all three and refuses any other argument (an unparsable or missing port fell back to its default).
+- **Keyring requests are signed in full, and each proof works once** (`spark-keyring-server` `handle_wire`; `spark-wire` `Auth`, `Req::signing_bytes`; `spark-net` `Remote::authorized`) (security review: further fixes)
+  - The Ed25519 signature covers `spark/v2/keyring-request` and the whole encoded request, including the minute challenge and a random 32-byte nonce (was a signature over the challenge alone, which could be attached to any operation on that account for the rest of the minute).
+  - Spent nonces are kept until their minute expires, so a replay on another connection, concurrently or after restart is refused; the client fetches a fresh challenge for every authenticated call.
+  - A persisted minute high-water mark refuses requests after the clock moves backward, and at most 65,536 authenticated requests are admitted per minute service-wide, refused before any change.
+  - `handle` still checks only the challenge signature and is for in-process use; only `handle_wire`, which the network listeners call, checks the full request, nonce and clock.
+- **Storage tokens have one signing key per size class and random serials** (`spark-store::mint`; keyring `GetIssuerKey`, `WithdrawTokens`; content `Put`; `Client::upload`)
+  - Each class 10–40 has its own key, and the content service verifies a token only under the claimed class's keys (was one key for every class, so a token charged at 1 KiB could carry a hidden claim for a larger class).
+  - A withdrawal takes 1–64 blinded messages of 256 bytes and debits quota only after all are signed, so a malformed batch costs nothing; an exact retry from the same account returns the stored signatures without a second debit (security review: lost upload/refund responses).
+  - Token serials are 32 random bytes (were a per-client `u8` counter followed by the first 8 bytes of the keyring address, which the content service saw at spend).
+- **Uploads are journaled and can be finished after a crash or seed recovery** (`Client::retry_pending_upload`; `spark-keyring::model::PendingUpload`; content `Put`) (security review: lost upload/refund responses)
+  - Before withdrawing, the client saves the ciphertext, claim, pinned key and unblinding state in the encrypted keyring; `retry_pending_upload` completes that exact upload, and new sends are refused with `PendingUpload` until it does.
+  - The content service answers an exact retry (same token claim, name and ciphertext) with the original receipt, without counting another holder.
+  - Exposed as `Session::retry_pending_upload`, the FFI method of the same name and CLI `retry-upload PROFILE`.
+- **Refunds are blind signatures from a separate refund mint** (content `Release`, `GetRefundKey`; keyring `CreditRefund`; `Client::release_upload`) (security review: refund replay; lost upload/refund responses)
+  - The content service blind-signs a refund claim (own `spark/v1/refund` domain) with a per-class refund key, only at the class the receipt was charged; the keyring service holds only those public keys and credits the claimed class's size (`Release` returned a counter value, and `CreditRefund` credited any amount the caller named for any unseen bytes).
+  - A release retried with the same blinded request returns the stored signature and a different one is refused; a redeemed refund retried by the same account succeeds without a second credit, and from another account is refused.
+  - `Client::release_upload` saves the claim and unblinding state in the keyring before releasing, so a lost response can be finished after seed recovery; it is not exposed in `Session`, FFI or CLI.
+- **Receipts are random and one per upload; deleting a room chunk needs one** (content `Put`, `Delete`; `spark-keyring` `Delta::AddUpload`, `Delta::ReleaseUpload`) (security review: duplicate upload losing the first receipt; receipts unrefundable after deletion)
+  - Receipts are 32 OS-random bytes (were a guessable counter stored as-is); the receipt row keeps their SHA-256 with the charged class, and the spent-token row keeps the receipt itself to answer an exact retry.
+  - The keyring tracks uploads by receipt (was by chunk name, so uploading the same file twice dropped the first receipt); a release frees one receipt.
+  - `Delete` requires a receipt issued for that room chunk and not yet released (was the name alone).
+  - Deleting empties the ciphertext but keeps the receipt count, so outstanding receipts still refund and the row goes with the last one (the receipts were deleted with it); until then the chunk reads as absent and its name stays taken.
+- **Media and room chunks have disjoint addresses, and a fetched file must match its address** (`spark-chunk` `media::name_of`, `room::name`; content `Put`; `Client::fetch_file`) (security review: substitute media; room chunks at media addresses)
+  - Media names are SHA-256 of the chunk with the top bit cleared and room names have it set; `Put` refuses room chunks without the bit, and keyring chunks.
+  - `fetch_file` checks that the chunk is media and hashes to the requested name before decrypting (anyone holding the file key could serve another valid ciphertext in its place).
+- **Room log chunks are sealed with a random nonce** (`spark-chunk::room::seal`, `Client::send`) (was derived from `(lane, seq)`, reusing the keystream whenever a stale or restored client wrote a different message to the same slot)
+- **Room entries are authenticated before they enter history** (`spark-sync::Signed`; `Client::fetch_entry`, `Client::sync`; `spark-keyring::model::Generation::members`)
+  - The signature also covers a hash of the MLS group ID and generation root, and the entry's vector clock; the slot's lane must be the signer's message lane.
+  - Each generation keeps its member roster in the keyring, carried in invitations; entries with a wrong epoch, a non-member signer, clock lanes outside the roster, a bad signature or a non-message payload are dropped before ordering (only a bad signature was dropped, when building the displayed messages after ordering; epoch, membership and clock lanes were not checked).
+  - Lanes are scanned from each generation's own roster (was the current MLS members for every generation), and a joiner derives its current generation from MLS rather than taking it from the invitation.
+- **Sync gets past long gaps and bad entries** (`Client::sync`) (security review: long gaps; malicious ciphertext aborting sync)
+  - Each lane keeps an in-memory cursor: up to 256 forward requests per call, stopping after `probe_ahead` (clamped to 1–256) consecutive misses and resuming there next call (was restarting from the last held entry, so a gap longer than `probe_ahead` hid everything after it).
+  - A separate sweep walks up to 256 earlier slots per call, requesting the ones not held, so temporarily withheld entries are found later.
+  - An entry that fails to decrypt, decode or verify counts as a miss instead of aborting the sync; network errors still return.
+  - Held entries are matched by generation, lane and sequence (were matched by lane and sequence only, so once an earlier generation's entry was held, a later generation's entry at the same lane and sequence was never added).
+- **Ordering runs in O((N+C) log N)** (`spark-sync::order`) (security review: quadratic multi-lane ordering)
+  - Edges are each lane's chain plus one per other-lane clock observation (was a comparison of every pair).
+  - Two entries that observe each other form a claimed cycle, broken at the lowest remaining index (were treated as concurrent).
+- **Keyring writes are compare-and-swap, and restore fails loudly** (keyring `PutSnapshot`; `Client::save_keyring`, `load_keyring`, `load_mls`) (security review: stale devices overwriting newer state; restore dropping bad delta or MLS state)
+  - `PutSnapshot` carries the expected snapshot hash and delta count; a stale writer is refused and must reopen, while an exact resend of the current snapshot is acknowledged.
+  - The client resends an unacknowledged snapshot byte-for-byte before writing a newer one.
+  - Restore refuses deltas without a snapshot, a snapshot replaced between its two reads, an undecodable delta and a room whose MLS state is missing or unreadable (deltas without a snapshot read as a new account, bad deltas and such rooms were skipped, and a replacement between reads went unnoticed).
+- **Name issuer: payments fail closed, one key per price, server clock, nonce-bound transfers** (`spark-issuer` `Issuer`, `PaymentVerifier`) (security review: forged payment references; cheap signature for an expensive grant; forged dates; transfer replay and concurrent registration; lost payment response)
+  - `Purchase` signs only when a configured `PaymentVerifier` accepts the payment, amount and blinded request; the default refuses all and consumes nothing (was any unused reference).
+  - Each price has its own signing key, provisioned out of band (`provision_price`) and persisted; `GetIssuerKey` takes the price, and redemption verifies under the key for the claim's price (was one key for all prices, so a 1-unit purchase could carry a 255-month premium grant).
+  - Expiry and grace use the server's day clock and ignore the request's `today`; zero-month grants and date overflow are refused before the voucher is spent.
+  - Each registration, renewal and transfer stores a fresh random `transfer_nonce` that the transfer signature covers (new `TransferChallenge` op), and transfers need a live name, so an A→B→A replay fails.
+  - An exact purchase retry returns the stored blind signature; storage vouchers outside classes 20–40 price at 0 and match no key (classes below 20 cost the same as class 20, and the shift overflowed above class 83).
+- **Connections are bounded in number, time and size** (`spark-cli::serve`; `spark-transport::Channel`) (security review: idle and slow-drip connections)
+  - Each listener serves at most 128 connections at once.
+  - A connection gets 15 seconds for the TLS and WebSocket handshake, then 90 seconds per frame, an absolute deadline that small reads do not extend (there was no timeout).
+  - Assembled WebSocket messages are capped at `MAX_FRAME` (16 MiB) on both ends, the same as frames (was tungstenite's default of 64 MiB).
+- **MLS changes are authorized on receipt** (`spark-mls` `Room::process`, `validate_proposal`, `validate_leaf`)
+  - Commits must come from a current owner, and every proposal is checked before it is stored or merged: adds and owner-set changes by owners only, removals by owners or of oneself, updates keeping the same identity; the resulting owner set must be nonempty and within the members (was merging whatever OpenMLS accepted).
+  - A leaf's credential must equal its signature key and identities must be unique, also in the group a welcome joins (`Room::join`); `add` refuses a key package for an existing member, and other proposal types and extensions are refused.
+  - Removing an owner and shrinking the owner set happen in one commit (were two).
+  - Owner sets must be encoded sorted and hold only valid Ed25519 keys (unsorted encodings were re-sorted; duplicates were already refused).
+- **Contacts replace open contact requests** (`spark-client` `add_contact`, `contact_note`, `contact_inbox`; keyring `PutRequest`, `inbox_gate`; `spark-identity::reach`; spec F5)
+  - Up to 64 approved contacts (name, identity, a random permit for them to write to this inbox, their permit for theirs) live in the encrypted keyring; a 96-byte contact card carries identity and permit.
+  - The keyring service holds only permit hashes, replaced with each snapshot; a request needs a listed permit and a body of at most 16 KiB, one note stays pending per permit, and changing the list clears the tray (the "blind token" was never verified, so any unused bytes delivered a request).
+  - Requests are signed by the sender inside the AEAD; the inbox shows a note only when the signature verifies and the sender is the contact holding that permit.
+  - A new `SetContacts` op replaces the permit list without a snapshot and clears the tray; the client sends the list only with `PutSnapshot`.
+  - Exposed through `Session`, FFI and CLI (`docs/zh/CLI.md`).
+- **Push is off by default and turns on only with the exact warning** (`spark-transport::push` `Setting`, `Consent`; `Session::enable_push`, `push_state`; FFI) (resolves the Stage 12 finding; spec D3 reversed)
+  - `Setting::default()` is `Off` (was `On`); `Setting::On` needs a `Consent` (was a plain variant), whose only constructor accepts exactly `ENABLE_WARNING`.
+  - `Config::push_consent` holds the accepted text and is rechecked on each open; a reworded warning yields `PushState::Stale`, never on. Nothing registers yet, as there is no delivery service.
+  - W2 in `docs/threats.toml` records the decision, and gate 12 also checks that spec D3 says off by default.
+  - `spark-cli` was not updated for `Config::push_consent` and `SessionError::WarningNotShown`, so `spark-cli` and its tests, including 14 of the 52 added, do not compile at this commit (E0063, E0004; fixed in the next one).
+- **The CLI is also a terminal chat client** (`spark-cli::terminal`; `docs/zh/CLI.md`)
+  - Profile commands cover accounts, rooms, invitations, messages, live chat, attachments and contacts; the diagnostic commands remain.
+  - A profile directory (0700) holds `profile.json` (0600) with the recovery phrase unencrypted, and each command takes an OS lock on the profile's `lock` file.
+  - `key-package` saves the private join state first (`Client::saved_key_package`), so a later process can accept the invitation.
+  - Room names and messages are printed with control characters escaped.
+- Measured:
+  - 2026-09-11 (the review's date; the runs are not dated), whole workspace with locked dependencies, before the parent-directory check and indexed range reads: 289 tests passed (`docs/SECURITY-REVIEW-2026-09-11.md`). The run built `spark-cli`, so it predates this commit's push change.
+  - 2026-09-11, same source and caveat, after the parent-directory check and indexed range reads (2 new tests): the store, keyring, invariants and CLI suites, 155 passed.
+  - 2026-11-25, this commit's tree: `cargo test --workspace` fails to build (`spark-cli`: E0063, E0004); with `spark-cli` excluded, 243 passed, 0 failed.
+- Tests added: 52
+  - security invariants (12): forged or upgraded storage and refund tokens, refund replay, deletion without a receipt, unapproved contact permits and forged senders, transplanted archive signatures, keystream reuse, room chunks at media addresses, double-debited withdrawals.
+  - name issuer (8): unverified payments, cheap price keys, forged and overflowing dates, transfer replay, concurrent registration, lost purchase responses, storage price overflow.
+  - client end to end (8): contact approval and revocation, refunds, stale-device overwrites, duplicate-upload receipts, lost upload and refund responses, long gaps, media at the wrong address.
+  - keyring request auth (5): tampered requests, nonce and concurrent replay, clock rollback, replay after restart.
+  - SQLite store (6): lost commits or surviving abandoned transactions, double spends across connections, unstable secrets, exposed files and directories, cross-account range reads.
+  - CLI subprocesses (4): cross-process join, send, restore and share; live chat and profile locking; profile permissions; server kill and restart.
+  - MLS rooms (3): non-owner owner-set changes and removals built with raw OpenMLS, key packages claiming another identity.
+  - ordering (2): large interleaved histories and extreme clocks, longer cycles.
+  - push (2): enabling without the exact warning, an incomplete warning; the existing default test now guards off (was on).
+  - serve deadlines (2): slow-drip reads, frame budget below the cover interval.
+- Docs: new `docs/SECURITY-REVIEW-2026-09-11.md` (fixes with their tests, deployment conditions, unresolved limits) and `docs/zh/CLI.md` (CLI walkthrough); README (new "Terminal client"; "Status" test-count line and Stage 12 push paragraph; "Push" gains "Off by default, and loud to turn on"; keyring row in "The three services"); `docs/SPARK-SPEC.md` and `docs/zh/SPARK-SPEC.md` (F4 dissolve, F5 rewritten as contacts-only, F7 receipts, W2, D3); `docs/SPARK-BUILD-NOTES.md` and `docs/zh/SPARK-BUILD-NOTES.md` (§5 "Build order": the CLI's role); `docs/PROTOCOL.md` (status line, §1, §3.1–3.2, §4, §5–5.2, §6.1–6.3, §7 rewritten as "Storage authorization, deletion and blind refunds", §8, §9.5).
+- Total: 63 .rs files changed (7 new), +6000 / −853 lines; data and config files: `docs/layering.toml`, `docs/permitted-knowledge.toml`, `docs/threats.toml`, `server/content-schema.toml`, `server/issuer-schema.toml`, `server/keyring-schema.toml`; dependencies: added `rusqlite` 0.32 with bundled SQLite (`spark-store`; brings in `libsqlite3-sys` and 7 more packages); `spark-store` also uses `spark-crypto`, `getrandom` 0.4, `serde` and `postcard`, and `spark-cli` `serde_json` 1 and serde's `derive` feature (all already in the graph); tests: 233 → 285 `#[test]` functions (`cargo test --workspace` does not build at this commit; see Measured).
+
 ## Beta 9: Add spark-net and FFI bindings
 
 - **New crate `spark-net` holds the networked client** (`crates/spark-net`, layer 6, `io`) (`Remote` lived in `spark-cli`, a binary with no lib target that links all three servers, so no other client could depend on it)
