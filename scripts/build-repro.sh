@@ -55,7 +55,7 @@ export ASMFLAGS="$CFLAGS"
 # Only on Linux. macOS cannot simply drop it: dyld refuses to *execute* a Mach-O
 # with no LC_UUID, so a build script linked this way fails to run and the build
 # never finishes. There the identifier is normalised out of the comparison instead
-# (see verify-reproducible.sh), which is a weaker claim honestly stated rather than
+# (see repro-manifest.sh), which is a weaker claim honestly stated rather than
 # a stronger one quietly assumed. Linux builds get the unqualified version.
 if [ "$(uname -s)" != "Darwin" ]; then
   export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,--build-id=none"

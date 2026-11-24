@@ -1,5 +1,28 @@
 # Changelog
 
+## Beta 11: Raise rust-version to 1.95; fix the terminal client build
+
+- **`rust-version` 1.94 → 1.95** (`Cargo.toml`)
+- **The FFI library is in the reproducibility check** (`scripts/repro-manifest.sh`; `crates/spark-ffi/build.rs`, new)
+  - `libspark_ffi.a` and `libspark_ffi.dylib` (`.so` on Linux) are compared (the dylib was excluded along with the proc-macro dylibs and the static archive was never hashed, though the README said both were byte-identical).
+  - The dylib's install name is `@rpath/libspark_ffi.dylib` (was its absolute output path in the builder's target directory, which shipped inside the library and made two builds differ by 291 bytes).
+- **The reproducibility check reads cargo's per-unit build layout** (`scripts/repro-manifest.sh`): dependency outputs under `build/<package>/<hash>/out/` are compared as well as those in `deps/` (current cargo puts them there, so with the old `-maxdepth 2` builds would have compared only the 18 top-level artifacts).
+- **One script decides what counts as an artifact and how it is hashed** (`scripts/repro-manifest.sh`, new): `verify-reproducible.sh` calls it (it had its own `find`).
+- **The terminal client compiles again** (`spark-cli` `terminal.rs`) (Beta 10 added `Config::push_consent` and `SessionError::WarningNotShown` to `spark-net` and `spark-ffi` without updating the CLI, so `spark-cli` and its tests did not build)
+  - `Profile::config` leaves `push_consent` empty: the terminal client has no push command, so push stays off.
+  - `WarningNotShown` reads "push was not turned on: show the current warning and pass back exactly what was shown".
+  - The test deployments in `tests/ffi.rs` and `tests/terminal.rs` leave `push_consent` empty too.
+- **Docs and help text match what the code does** (`docs/zh/CLI.md`, `terminal::usage`, `spark-identity` crate doc)
+  - `spark help` says `serve` keeps server data, keys and the TLS pin in `--data-dir` (default `spark-server-data`) across restarts (it said memory only, though Beta 10 made it durable).
+  - `docs/zh/CLI.md` drops its warning that server data lives only in memory, which contradicted its own `--data-dir` paragraph, and points to the security review instead; its test scope names the `durable_server` test and no longer lists server persistence as missing.
+  - The `spark-identity` crate doc names `tests/vectors.txt` (was `vectors.json`).
+- **Code follows the newer toolchain, behavior unchanged** (`spark-mls`, `spark-client`, `spark-cli`, `spark-keyring-server`, `spark-ffi`): nested `if let`s became let-chains, `chunks_exact` became `as_chunks`, the deprecated `fetch_update` became `try_update`, the client's scan map got named key and cursor types, one needless borrow went, and rustfmt rewrapped one `#[error]` attribute.
+- Measured:
+  - 2026-11-24: a snapshot of Beta 10 fails `cargo check --workspace --all-targets` (E0063, E0004 in `spark-cli`); the working tree passes `cargo test --workspace` (293 passed, 0 failed), `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
+  - 2026-11-24, `scripts/verify-reproducible.sh`, two fresh builds: 265 artifacts identical, both FFI libraries among them (the README's 251 was with the flat `deps/` layout; the old selection finds 18 in the new layout); `libspark_ffi.dylib` differed in 291 bytes before the `@rpath/` install name and in none after. The Linux `.so` was not compared.
+- Docs: README quick-start count and the FFI paragraph of "Status"; `docs/zh/CLI.md` "构建与启动" and "验证范围".
+- Total: 12 .rs files changed (1 new), +58 / −30 lines; data and config files: `scripts/repro-manifest.sh` (new), `scripts/verify-reproducible.sh`, `Cargo.toml` (`rust-version`), `scripts/build-repro.sh` (comments only); dependencies unchanged; tests: `spark-cli` did not compile → 293 (`cargo test --workspace` all passing).
+
 ## Beta 10: Store server data in SQLite; add terminal client
 
 - **Servers store their data in SQLite, and each request commits before it is answered** (`spark-store` `Db`, `Transaction`; `handle` in the keyring, content and issuer services) (security review: further fixes)
