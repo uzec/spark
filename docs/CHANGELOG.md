@@ -1,5 +1,29 @@
 # Changelog
 
+## Beta 12: Deliver new messages on the next sync; keep cover traffic while idle
+
+- **A long-running client sees each new message on its next sync** (`spark-client` `Client::sync`) (the forward cursor moved past every empty slot it probed, so in a quiet room it ran ahead of the newest message by `probe_ahead` slots per call; later messages were found only by the sweep, whose round grew with the time spent polling)
+  - Each call scans forward from one past the newest entry held in the lane; no forward position is stored.
+  - A gap walk looks past that frontier once per call, `probe_ahead` slots from where it last stopped, and starts over once it is 256 slots (`GAP_WINDOW`) past the frontier. A gap of up to 256 missing slots is crossed within 256 / `probe_ahead` calls; a longer run hides the entries after it until it is filled (was crossed eventually at any length).
+  - The sweep revisits holes below the frontier only (was up to the forward cursor), so a quiet sync costs the same however long the client has been polling.
+- **Paced connections keep the cover-traffic schedule while idle** (`spark-transport` `Scheduled`; `spark-net` `Remote`) (a paced connection transmitted only while a request waited for its reply, sleeping a full interval before each slot, so its frames showed when the client had something to say, one interval late; README and W4 said it transmitted whether or not it had anything)
+  - Each paced connection has a thread of its own that sends one uniform frame at every boundary of a clock started when the connection opened, carrying the queued requests or nothing. A call queues its request for the next boundary (was a full interval's sleep) and waits for the reply; several calls can wait at once (they took turns on the connection's lock).
+  - A boundary missed because the previous slot's answer was slow is skipped rather than sent late. Dropping the connection stops its thread.
+  - `Paced::call`, `Paced::turn_slot` and the thread turn a slot through one routine (`call` and `turn_slot` each had their own copy).
+  - `Remote` takes each paced connection's schedule from `hysteria::enable(Platform::current())` before connecting, so cover traffic is refused on iOS, and `Session::open` answers a nonzero `cover_seconds` there with `BadConfig` (nothing called `enable`, so a client paced on any platform).
+- **The server answers a paced frame before handling what it carried** (`spark-cli` `serve::paced_session`) (it handled a completed request first, so a frame carrying one was answered after the handling and a dummy at once, and the delay showed which frames carried something)
+  - Replies go out in the answer to the next frame, so a paced request waits up to two intervals, one for the next slot and one for its reply (was one); `spark remote-demo` help puts a dozen requests at twenty minutes (was a quarter of an hour).
+- **W4 describes the paced path as built** (`docs/threats.toml`): its mitigation names the fixed clocks and the answer-before-handling order, and its evidence adds the three tests for them. Its residual says handling that outlasts an interval still delays the next frame's answer and that a request waits up to two minutes, points to `Platform::availability` (was a "W2's platform note" that does not exist), and counts the tests it names by position correctly.
+- Measured:
+  - 2026-11-25, two accounts in one room on in-process services, `probe_ahead` 3 as in `spark chat`: after 3,000 quiet syncs, 6 consecutive messages each needed 9–37 syncs to appear → 1 each; a quiet sync made 99 content requests after 10 syncs and 477 after 310 → 18 at both (three lanes). The message figures come from a throwaway test outside the repository, the request counts from the new `end_to_end.rs` polling test.
+  - 2026-11-25, one client on a loopback deployment, 20 ms slots, three paced connections: slots sent during 50 idle intervals 0 → 150–151; one message sent in 682 ms → 754–1,078 ms over three runs (throwaway test outside the repository).
+  - 2026-11-25, a request frame to a keyring service whose handling takes 250 ms: answered after 256 ms → 0.2 ms (`cover_traffic.rs` answer-timing test, run against both orders).
+- Tests added: 5
+  - sync polling (2): a quiet sync costing more the longer the client has polled, or a new message missing the next sync; a gap that opens while a client polls not being crossed within the walk window. The existing long-gap test now requires the gap to be crossed on the first sync (was the second).
+  - cover traffic (3): an idle paced client falling silent or sending more than one frame per boundary; a scheduled connection carrying requests putting more, fewer or differently sized frames on the wire than an idle one, in either direction; a frame carrying a request being answered only after the request is handled.
+- Docs: `docs/PROTOCOL.md` §5.2 "Polling"; README "Cover traffic" (the schedule, the server's answer order, the latency) and the Gate 11 and backgrounding paragraphs; `docs/threats.toml` W4.
+- Total: 12 .rs files changed (0 new), +672 / −108 lines; data and config files: `docs/threats.toml`; dependencies unchanged; tests: 293 → 298 (`cargo test --workspace` all passing).
+
 ## Beta 11: Raise rust-version to 1.95; fix the terminal client build
 
 - **`rust-version` 1.94 → 1.95** (`Cargo.toml`)
